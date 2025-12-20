@@ -14,7 +14,7 @@ code: ArrayList(u8),
 map: HashMap,
 
 const Block = struct {
-    mem: []align(std.mem.page_size) u8,
+    mem: []align(std.heap.pageSize()) u8,
     cycle_count: u32 = 0,
     vacant: bool = true,
 };
@@ -26,8 +26,8 @@ pub fn init(allocator: Allocator) !JitCompiler {
     };
 }
 
-pub fn deinit(self: *JitCompiler, _: Allocator) void {
-    self.code.deinit();
+pub fn deinit(self: *JitCompiler, allocator: Allocator) void {
+    self.code.deinit(allocator);
 
     var it = self.map.iterator();
     while (it.next()) |entry| {
@@ -37,7 +37,7 @@ pub fn deinit(self: *JitCompiler, _: Allocator) void {
         log.debug("block of {} instructions found at PC: 0x{X:0>8}", .{ block.cycle_count, entry.key_ptr.* });
 
         if (builtin.os.tag != .windows) {
-            std.os.munmap(block.mem);
+            std.posix.munmap(block.mem);
         } else {
             const MEM_RELEASE = std.os.windows.MEM_RELEASE;
             std.os.windows.VirtualFree(block.mem.ptr, 0, MEM_RELEASE);
@@ -164,7 +164,7 @@ pub fn execute(self: *JitCompiler, bp: *BytePusher) u32 {
 }
 
 fn panic(comptime format: []const u8, args: anytype) noreturn {
-    @setCold(true);
+    @branchHint(.cold);
     std.debug.panic(format, args);
 }
 

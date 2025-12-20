@@ -1,6 +1,5 @@
 const std = @import("std");
 const JitCompiler = @import("JitCompiler.zig");
-const AudioQueue = @import("util.zig").AudioQueue;
 const Allocator = std.mem.Allocator;
 
 const BytePusher = @This();
@@ -14,10 +13,8 @@ pc: u24 = 0x000000,
 memory: *[mem_size]u8,
 jit: JitCompiler,
 
-audio_queue: AudioQueue,
-
 pub fn init(allocator: Allocator, path: []const u8) !BytePusher {
-    const memory = try allocator.alignedAlloc(u8, @alignOf(u24), mem_size);
+    const memory = try allocator.alignedAlloc(u8, .of(u24), mem_size);
     errdefer allocator.free(memory);
 
     @memset(memory, 0);
@@ -28,16 +25,11 @@ pub fn init(allocator: Allocator, path: []const u8) !BytePusher {
     const len = try file.readAll(memory);
     log.info("rom size: {}B", .{len});
 
-    const audio_buf = try allocator.alloc(u8, 1 << 15);
-    errdefer allocator.free(audio_buf);
-
-    return .{ .memory = memory[0..mem_size], .jit = try JitCompiler.init(allocator), .audio_queue = AudioQueue.init(audio_buf) };
+    return .{ .memory = memory[0..mem_size], .jit = try JitCompiler.init(allocator) };
 }
 
 pub fn deinit(self: *BytePusher, allocator: Allocator) void {
     self.jit.deinit(allocator);
-
-    allocator.free(self.audio_queue.inner.buf);
     allocator.destroy(self.memory);
 }
 
@@ -46,7 +38,7 @@ pub fn fetch(self: *BytePusher) u24 {
 }
 
 pub fn read(self: *const BytePusher, comptime T: type, addr: u24) T {
-    const len = @divExact(@typeInfo(T).Int.bits, 8);
+    const len = @divExact(@typeInfo(T).int.bits, 8);
 
     return switch (T) {
         u24, u16, u8 => std.mem.readInt(T, self.memory[addr..][0..len], .big),
@@ -55,7 +47,7 @@ pub fn read(self: *const BytePusher, comptime T: type, addr: u24) T {
 }
 
 fn write(self: *BytePusher, comptime T: type, addr: u24, value: T) void {
-    const len = @divExact(@typeInfo(T).Int.bits, 8);
+    const len = @divExact(@typeInfo(T).int.bits, 8);
 
     switch (T) {
         u24, u16, u8 => std.mem.writeInt(T, self.memory[addr..][0..len], value, .big),

@@ -1,19 +1,13 @@
+const c = @import("lib.zig").c;
 const std = @import("std");
-const glfw = @import("glfw");
-const sysaudio = @import("sysaudio");
 const gl = @import("gl");
 const zgui = @import("zgui");
 const emu = @import("emu.zig");
 
-const Window = glfw.Window;
-const Key = glfw.Key;
-const Mods = glfw.Mods;
-const Action = glfw.Action;
-const GLuint = gl.GLuint;
-
 const Allocator = std.mem.Allocator;
 const BytePusher = @import("BytePusher.zig");
 const FrameCounter = @import("util.zig").FrameCounter;
+const Audio = @import("Audio.zig");
 
 const win_width = 1280;
 const win_height = 720;
@@ -21,35 +15,58 @@ const win_height = 720;
 const bp_width = BytePusher.width;
 const bp_height = BytePusher.height;
 
+const errify = @import("lib.zig").errify;
+
+var gl_procs: gl.ProcTable = undefined;
+
+const title = "BytePusher JIT (?)";
+
 pub const Gui = struct {
     const log = std.log.scoped(.gui);
 
-    window: Window,
+    window: *c.SDL_Window,
+    ctx: *c.SDL_GLContextState,
+
     framebuffer: FrameBuffer,
+    audio: Audio,
 
     pub fn init(allocator: Allocator) !Gui {
-        if (!glfw.init(.{})) return error.glfw_init_failed;
-        glfw.setErrorCallback(handleError);
+        errdefer |err| if (err == error.sdl_error) log.err("SDL Error: {s}", .{c.SDL_GetError()});
 
-        const window = Window.create(win_width, win_height, "BytePusher JIT (?)", null, null, .{}) orelse return error.glfw_window_init_failed;
-        glfw.makeContextCurrent(window);
-        glfw.swapInterval(1); // enable vsync
+        c.SDL_SetMainReady();
 
-        window.setKeyCallback(handleKeyInput);
+        try errify(c.SDL_Init(c.SDL_INIT_AUDIO | c.SDL_INIT_VIDEO | c.SDL_INIT_EVENTS));
 
-        const proc_address = struct {
-            fn inner(_: void, name: [:0]const u8) ?*const anyopaque {
-                return glfw.getProcAddress(name);
-            }
-        }.inner;
+        try errify(c.SDL_SetAppMetadata(title, "0.1.0", "moe.paoda.bp-jit"));
+        try errify(c.SDL_GL_SetAttribute(c.SDL_GL_CONTEXT_MAJOR_VERSION, gl.info.version_major));
+        try errify(c.SDL_GL_SetAttribute(c.SDL_GL_CONTEXT_MINOR_VERSION, gl.info.version_minor));
+        try errify(c.SDL_GL_SetAttribute(c.SDL_GL_CONTEXT_PROFILE_MASK, c.SDL_GL_CONTEXT_PROFILE_CORE));
+        try errify(c.SDL_GL_SetAttribute(c.SDL_GL_CONTEXT_FLAGS, c.SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG));
 
-        try gl.load({}, proc_address);
+        const window: *c.SDL_Window = try errify(c.SDL_CreateWindow(title, win_width, win_height, c.SDL_WINDOW_OPENGL));
+        errdefer c.SDL_DestroyWindow(window);
+
+        const ctx = try errify(c.SDL_GL_CreateContext(window));
+        errdefer errify(c.SDL_GL_DestroyContext(ctx)) catch {};
+
+        try errify(c.SDL_GL_MakeCurrent(window, ctx));
+        errdefer errify(c.SDL_GL_MakeCurrent(window, null)) catch {};
+
+        if (!gl_procs.init(c.SDL_GL_GetProcAddress)) return error.sdl_gl_init_failed;
+
+        gl.makeProcTableCurrent(&gl_procs);
+        errdefer gl.makeProcTableCurrent(null);
+
+        try errify(c.SDL_GL_SetSwapInterval(1));
 
         zgui.init(allocator);
-        zgui.backend.initWithGlSlVersion(window.handle, "#version 330 core");
+        zgui.backend.init(window, ctx);
 
         return .{
             .window = window,
+            .ctx = ctx,
+            .audio = try Audio.init(),
+
             .framebuffer = try FrameBuffer.init(allocator),
         };
     }
@@ -61,57 +78,80 @@ pub const Gui = struct {
 
         self.framebuffer.deinit(allocator);
 
-        self.window.destroy();
-        glfw.terminate();
+        errify(c.SDL_GL_DestroyContext(self.ctx)) catch {};
+        c.SDL_DestroyWindow(self.window);
+        c.SDL_Quit();
     }
 
     pub fn run(self: *Gui, bp: *BytePusher) !void {
-        self.window.setUserPointer(bp); // expose BytePusher to glfw callbacks
-
         const vao_id = opengl_impl.vao();
-        defer gl.deleteVertexArrays(1, &[_]GLuint{vao_id});
+        defer gl.DeleteVertexArrays(1, vao_id[0..]);
 
         const emu_tex = opengl_impl.screenTex(self.framebuffer.get(.host));
-        const out_tex = opengl_impl.outTex();
-        defer gl.deleteTextures(2, &[_]GLuint{ emu_tex, out_tex });
+        defer gl.DeleteTextures(1, emu_tex[0..]);
 
-        const fbo_id = try opengl_impl.frameBuffer(out_tex);
-        defer gl.deleteFramebuffers(1, &fbo_id);
+        const out_tex = opengl_impl.outTex();
+        defer gl.DeleteTextures(1, out_tex[0..]);
+
+        const fbo_id = try opengl_impl.frameBuffer(out_tex[0]);
+        defer gl.DeleteFramebuffers(1, fbo_id[0..]);
 
         const prog_id = try opengl_impl.program(); // Dynamic Shaders?
-        defer gl.deleteProgram(prog_id);
+        defer gl.DeleteProgram(prog_id);
 
         var quit = std.atomic.Value(bool).init(false);
         var counter = try FrameCounter.start();
 
-        const thread = try std.Thread.spawn(.{}, emu.run, .{ bp, &self.framebuffer, &quit, &counter });
+        const thread = try std.Thread.spawn(.{}, emu.run, .{ bp, &self.framebuffer, &self.audio, &quit, &counter });
         defer thread.join();
 
-        while (!self.window.shouldClose()) {
-            glfw.pollEvents();
+        try errify(c.SDL_ResumeAudioStreamDevice(self.audio.stream)); // Start Playback
+
+        emu_loop: while (true) {
+            if (quit.load(.monotonic)) break :emu_loop;
+
+            var event: c.SDL_Event = undefined;
+
+            while (c.SDL_PollEvent(&event)) {
+                _ = zgui.backend.processEvent(&event);
+
+                // TODO(paoda): Keybaord Inputs
+                switch (event.type) {
+                    c.SDL_EVENT_QUIT => break :emu_loop,
+                    c.SDL_EVENT_KEY_DOWN => {
+                        const ptr: *u16 = @ptrCast(@alignCast(bp.memory));
+                        ptr.* |= key(event.key.scancode);
+                    },
+                    c.SDL_EVENT_KEY_UP => {
+                        const ptr: *u16 = @ptrCast(@alignCast(bp.memory));
+                        ptr.* &= ~key(event.key.scancode);
+                    },
+                    else => {},
+                }
+            }
 
             // Draw Bytepusher Screen to Texture
             {
-                gl.bindFramebuffer(gl.FRAMEBUFFER, fbo_id);
-                defer gl.bindFramebuffer(gl.FRAMEBUFFER, 0);
+                gl.BindFramebuffer(gl.FRAMEBUFFER, fbo_id[0]);
+                defer gl.BindFramebuffer(gl.FRAMEBUFFER, 0);
 
-                gl.viewport(0, 0, bp_width, bp_height);
-                opengl_impl.drawScreen(emu_tex, prog_id, vao_id, self.framebuffer.get(.host));
+                gl.Viewport(0, 0, bp_width, bp_height);
+                opengl_impl.drawScreen(emu_tex[0], prog_id, vao_id[0], self.framebuffer.get(.host));
             }
 
-            self.draw(out_tex, &counter);
+            self.draw(out_tex[0], &counter);
 
-            // Background Color
             const size = zgui.io.getDisplaySize();
-            gl.viewport(0, 0, @intFromFloat(size[0]), @intFromFloat(size[1]));
-            gl.clearColor(0, 0, 0, 1.0);
-            gl.clear(gl.COLOR_BUFFER_BIT);
+            gl.Viewport(0, 0, @intFromFloat(size[0]), @intFromFloat(size[1]));
+            gl.ClearColor(0, 0, 0, 1.0);
+            gl.Clear(gl.COLOR_BUFFER_BIT);
 
             zgui.backend.draw();
-            self.window.swapBuffers();
+
+            try errify(c.SDL_GL_SwapWindow(self.window));
         }
 
-        quit.store(true, .SeqCst);
+        quit.store(true, .monotonic);
     }
 
     fn draw(_: *Gui, tex_id: c_uint, counter: *FrameCounter) void {
@@ -121,12 +161,7 @@ pub const Gui = struct {
             _ = zgui.begin("Screen", .{ .flags = .{ .no_resize = true } });
             defer zgui.end();
 
-            const args = .{
-                .w = bp_width * 2,
-                .h = bp_height * 2,
-            };
-
-            zgui.image(@ptrFromInt(tex_id), args);
+            zgui.image(.{ .tex_data = null, .tex_id = @enumFromInt(tex_id) }, .{ .w = bp_width * 2, .h = bp_height * 2 });
         }
 
         {
@@ -136,29 +171,32 @@ pub const Gui = struct {
             zgui.text("FPS: {:0>3}", .{counter.lap()});
         }
     }
-
-    fn handleKeyInput(window: Window, key: Key, scancode: i32, action: Action, mods: Mods) void {
-        _ = scancode;
-        _ = mods;
-
-        const bp = window.getUserPointer(BytePusher) orelse {
-            log.err("glfw key callback does not have access to BytePusher state", .{});
-            return;
-        };
-
-        const key_ptr: *u16 = @ptrCast(@alignCast(bp.memory));
-
-        switch (action) {
-            .press => key_ptr.* |= emu.key(key),
-            .release => key_ptr.* &= ~emu.key(key),
-            else => {},
-        }
-    }
-
-    fn handleError(code: glfw.ErrorCode, description: [:0]const u8) void {
-        log.err("glfw: {}: {s}\n", .{ code, description });
-    }
 };
+
+fn key(code: c_uint) u16 {
+    return @byteSwap(switch (code) {
+        c.SDL_SCANCODE_1 => 1 << 0x1,
+        c.SDL_SCANCODE_2 => 1 << 0x2,
+        c.SDL_SCANCODE_3 => 1 << 0x3,
+        c.SDL_SCANCODE_4 => 1 << 0xC,
+
+        c.SDL_SCANCODE_Q => 1 << 0x4,
+        c.SDL_SCANCODE_W => 1 << 0x5,
+        c.SDL_SCANCODE_E => 1 << 0x6,
+        c.SDL_SCANCODE_R => 1 << 0xD,
+
+        c.SDL_SCANCODE_A => 1 << 0x7,
+        c.SDL_SCANCODE_S => 1 << 0x8,
+        c.SDL_SCANCODE_D => 1 << 0x9,
+        c.SDL_SCANCODE_F => 1 << 0xE,
+
+        c.SDL_SCANCODE_Z => 1 << 0xA,
+        c.SDL_SCANCODE_X => 1 << 0x0,
+        c.SDL_SCANCODE_C => 1 << 0xB,
+        c.SDL_SCANCODE_V => 1 << 0xF,
+        else => @as(u16, 0),
+    });
+}
 
 pub const FrameBuffer = struct {
     const buf_size = (bp_width * @sizeOf(u32)) * bp_height;
@@ -170,7 +208,7 @@ pub const FrameBuffer = struct {
     const Destination = enum { guest, host };
 
     pub fn init(allocator: Allocator) !FrameBuffer {
-        const buf = try allocator.alignedAlloc(u8, @alignOf(u24), buf_size * 2);
+        const buf = try allocator.alignedAlloc(u8, .of(u24), buf_size * 2);
         @memset(buf, 0);
 
         return .{
@@ -194,99 +232,99 @@ pub const FrameBuffer = struct {
 };
 
 const opengl_impl = struct {
-    fn drawScreen(tex_id: GLuint, prog_id: GLuint, vao_id: GLuint, buf: []const u8) void {
-        gl.bindTexture(gl.TEXTURE_2D, tex_id);
-        defer gl.bindTexture(gl.TEXTURE_2D, 0);
+    fn drawScreen(tex_id: gl.uint, prog_id: gl.uint, vao_id: gl.uint, buf: []const u8) void {
+        gl.BindTexture(gl.TEXTURE_2D, tex_id);
+        defer gl.BindTexture(gl.TEXTURE_2D, 0);
 
-        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, bp_width, bp_height, gl.RGBA, gl.UNSIGNED_INT_8_8_8_8, buf.ptr);
+        gl.TexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, bp_width, bp_height, gl.RGBA, gl.UNSIGNED_INT_8_8_8_8, buf.ptr);
 
         // Bind VAO
-        gl.bindVertexArray(vao_id);
-        defer gl.bindVertexArray(0);
+        gl.BindVertexArray(vao_id);
+        defer gl.BindVertexArray(0);
 
         // Use compiled frag + vertex shader
-        gl.useProgram(prog_id);
-        defer gl.useProgram(0);
+        gl.UseProgram(prog_id);
+        defer gl.UseProgram(0);
 
-        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 3);
+        gl.DrawArrays(gl.TRIANGLE_STRIP, 0, 3);
     }
 
-    fn program() !GLuint {
-        const vert_shader = @embedFile("shader/pixelbuf.vert");
-        const frag_shader = @embedFile("shader/pixelbuf.frag");
+    fn program() !gl.uint {
+        const vert_shader: [1][*]const u8 = .{@embedFile("shader/pixelbuf.vert")};
+        const frag_shader: [1][*]const u8 = .{@embedFile("shader/pixelbuf.frag")};
 
-        const vs = gl.createShader(gl.VERTEX_SHADER);
-        defer gl.deleteShader(vs);
+        const vs = gl.CreateShader(gl.VERTEX_SHADER);
+        defer gl.DeleteShader(vs);
 
-        gl.shaderSource(vs, 1, &[_][*c]const u8{vert_shader}, 0);
-        gl.compileShader(vs);
+        gl.ShaderSource(vs, 1, vert_shader[0..], null);
+        gl.CompileShader(vs);
 
         if (!shader.didCompile(vs)) return error.VertexCompileError;
 
-        const fs = gl.createShader(gl.FRAGMENT_SHADER);
-        defer gl.deleteShader(fs);
+        const fs = gl.CreateShader(gl.FRAGMENT_SHADER);
+        defer gl.DeleteShader(fs);
 
-        gl.shaderSource(fs, 1, &[_][*c]const u8{frag_shader}, 0);
-        gl.compileShader(fs);
+        gl.ShaderSource(fs, 1, frag_shader[0..], null);
+        gl.CompileShader(fs);
 
         if (!shader.didCompile(fs)) return error.FragmentCompileError;
 
-        const prog = gl.createProgram();
-        gl.attachShader(prog, vs);
-        gl.attachShader(prog, fs);
-        gl.linkProgram(prog);
+        const prog = gl.CreateProgram();
+        gl.AttachShader(prog, vs);
+        gl.AttachShader(prog, fs);
+        gl.LinkProgram(prog);
 
         return prog;
     }
 
-    fn vao() GLuint {
-        var vao_id: GLuint = undefined;
-        gl.genVertexArrays(1, &vao_id);
+    fn vao() [1]gl.uint {
+        var vao_id: [1]gl.uint = undefined;
+        gl.GenVertexArrays(1, vao_id[0..]);
 
         return vao_id;
     }
 
-    fn screenTex(buf: []const u8) GLuint {
-        var tex_id: GLuint = undefined;
-        gl.genTextures(1, &tex_id);
+    fn screenTex(buf: []const u8) [1]gl.uint {
+        var tex_id: [1]gl.uint = undefined;
+        gl.GenTextures(1, tex_id[0..]);
 
-        gl.bindTexture(gl.TEXTURE_2D, tex_id);
-        defer gl.bindTexture(gl.TEXTURE_2D, 0);
+        gl.BindTexture(gl.TEXTURE_2D, tex_id[0]);
+        defer gl.BindTexture(gl.TEXTURE_2D, 0);
 
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
 
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, bp_width, bp_height, 0, gl.RGBA, gl.UNSIGNED_INT_8_8_8_8, buf.ptr);
-
-        return tex_id;
-    }
-
-    fn outTex() GLuint {
-        var tex_id: GLuint = undefined;
-        gl.genTextures(1, &tex_id);
-
-        gl.bindTexture(gl.TEXTURE_2D, tex_id);
-        defer gl.bindTexture(gl.TEXTURE_2D, 0);
-
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, bp_width, bp_height, 0, gl.RGBA, gl.UNSIGNED_INT_8_8_8_8, null);
+        gl.TexImage2D(gl.TEXTURE_2D, 0, gl.RGBA, bp_width, bp_height, 0, gl.RGBA, gl.UNSIGNED_INT_8_8_8_8, buf.ptr);
 
         return tex_id;
     }
 
-    fn frameBuffer(tex_id: GLuint) !GLuint {
-        var fbo_id: GLuint = undefined;
-        gl.genFramebuffers(1, &fbo_id);
+    fn outTex() [1]gl.uint {
+        var tex_id: [1]gl.uint = undefined;
+        gl.GenTextures(1, tex_id[0..]);
 
-        gl.bindFramebuffer(gl.FRAMEBUFFER, fbo_id);
-        defer gl.bindFramebuffer(gl.FRAMEBUFFER, 0);
+        gl.BindTexture(gl.TEXTURE_2D, tex_id[0]);
+        defer gl.BindTexture(gl.TEXTURE_2D, 0);
 
-        gl.framebufferTexture(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, tex_id, 0);
-        gl.drawBuffers(1, &@as(GLuint, gl.COLOR_ATTACHMENT0));
+        gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
 
-        if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) != gl.FRAMEBUFFER_COMPLETE)
+        gl.TexImage2D(gl.TEXTURE_2D, 0, gl.RGBA, bp_width, bp_height, 0, gl.RGBA, gl.UNSIGNED_INT_8_8_8_8, null);
+
+        return tex_id;
+    }
+
+    fn frameBuffer(tex_id: gl.uint) ![1]gl.uint {
+        var fbo_id: [1]gl.uint = undefined;
+        gl.GenFramebuffers(1, fbo_id[0..]);
+
+        gl.BindFramebuffer(gl.FRAMEBUFFER, fbo_id[0]);
+        defer gl.BindFramebuffer(gl.FRAMEBUFFER, 0);
+
+        gl.FramebufferTexture(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, tex_id, 0);
+        gl.DrawBuffers(1, &.{gl.COLOR_ATTACHMENT0});
+
+        if (gl.CheckFramebufferStatus(gl.FRAMEBUFFER) != gl.FRAMEBUFFER_COMPLETE)
             return error.FrameBufferObejctInitFailed;
 
         return fbo_id;
@@ -295,20 +333,20 @@ const opengl_impl = struct {
     const shader = struct {
         const log = std.log.scoped(.shader);
 
-        fn didCompile(id: gl.GLuint) bool {
-            var success: gl.GLint = undefined;
-            gl.getShaderiv(id, gl.COMPILE_STATUS, &success);
+        fn didCompile(id: gl.uint) bool {
+            var success: [1]gl.int = undefined;
+            gl.GetShaderiv(id, gl.COMPILE_STATUS, success[0..]);
 
-            if (success == 0) err(id);
+            if (success[0] == 0) err(id);
 
-            return success == 1;
+            return success[0] == 1;
         }
 
-        fn err(id: gl.GLuint) void {
+        fn err(id: gl.uint) void {
             const buf_len = 512;
             var error_msg: [buf_len]u8 = undefined;
 
-            gl.getShaderInfoLog(id, buf_len, 0, &error_msg);
+            gl.GetShaderInfoLog(id, buf_len, null, &error_msg);
             log.err("{s}", .{std.mem.sliceTo(&error_msg, 0)});
         }
     };

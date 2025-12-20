@@ -1,20 +1,18 @@
 const std = @import("std");
-const glfw = @import("glfw");
-
-const Key = glfw.Key;
 
 const FrameCounter = @import("util.zig").FrameCounter;
-const AudioQueue = @import("util.zig").AudioQueue;
-
+const Audio = @import("Audio.zig");
 const BytePusher = @import("BytePusher.zig");
 const FrameBuffer = @import("platform.zig").FrameBuffer;
 
 const cycles_per_frame = 0x10000;
 
-pub fn run(bp: *BytePusher, fb: *FrameBuffer, quit: *std.atomic.Value(bool), counter: *FrameCounter) void {
+const log = std.log.scoped(.emu);
+
+pub fn run(bp: *BytePusher, fb: *FrameBuffer, audio: *Audio, quit: *std.atomic.Value(bool), counter: *FrameCounter) void {
     var frame_limiter = std.time.Timer.start() catch unreachable;
 
-    while (!quit.load(.SeqCst)) {
+    while (!quit.load(.monotonic)) {
 
         // jit.runFrame(bp); // 2x faster on my laptop
         interp.runFrame(bp);
@@ -22,12 +20,7 @@ pub fn run(bp: *BytePusher, fb: *FrameBuffer, quit: *std.atomic.Value(bool), cou
         const addr: u24 = bp.read(u16, 0x000006);
         const sample_ptr = bp.memory[addr << 8 ..][0..0x100];
 
-        {
-            bp.audio_queue.mutex.lock();
-            defer bp.audio_queue.mutex.unlock();
-
-            resample(&bp.audio_queue, sample_ptr, 48000);
-        }
+        audio.push(sample_ptr) catch log.err("failed to append to audio queue", .{});
 
         bp.updateFrameBuffer(fb.get(.guest));
         fb.swap();
@@ -36,36 +29,6 @@ pub fn run(bp: *BytePusher, fb: *FrameBuffer, quit: *std.atomic.Value(bool), cou
         // TODO: Less bad version of this please
         while (frame_limiter.read() < 16666666) std.atomic.spinLoopHint();
         frame_limiter.reset();
-    }
-}
-
-fn resample(audio_queue: *AudioQueue, input: *[256]u8, target_freq: usize) void {
-    const source_freq = 15360;
-    const gcd: usize = std.math.gcd(source_freq, target_freq);
-
-    const M = source_freq / gcd;
-    const N = target_freq / gcd;
-
-    // N / M
-    const inv_ratio = @as(f32, @floatFromInt(N)) / @as(f32, @floatFromInt(M));
-
-    const target_len: usize = @intFromFloat(input.len * inv_ratio);
-    const len_ratio: f32 = (input.len - 1) / @as(f32, @floatFromInt(target_len));
-
-    // std.debug.print("input  len: {}\n", .{input.len});
-    // std.debug.print("target len: {}\n", .{target_len});
-
-    for (0..target_len) |i| {
-        const n = @as(f32, @floatFromInt(i)) * len_ratio;
-        const idx: usize = @intFromFloat(n);
-        const d = n - @as(f32, @floatFromInt(idx));
-
-        const input_sample: f32 = @floatFromInt(input[idx]);
-        const input_sample_next: f32 = @floatFromInt(input[idx + 1]);
-
-        const sample: u8 = @intFromFloat((1 - d) * input_sample + d * input_sample_next);
-
-        audio_queue.inner.push(sample) catch @panic("oom");
     }
 }
 
@@ -88,28 +51,3 @@ const jit = struct {
         }
     }
 };
-
-pub fn key(code: Key) u16 {
-    return @byteSwap(switch (code) {
-        .one => 1 << 0x1,
-        .two => 1 << 0x2,
-        .three => 1 << 0x3,
-        .four => 1 << 0xC,
-
-        .q => 1 << 0x4,
-        .w => 1 << 0x5,
-        .e => 1 << 0x6,
-        .r => 1 << 0xD,
-
-        .a => 1 << 0x7,
-        .s => 1 << 0x8,
-        .d => 1 << 0x9,
-        .f => 1 << 0xE,
-
-        .z => 1 << 0xA,
-        .x => 1 << 0x0,
-        .c => 1 << 0xB,
-        .v => 1 << 0xF,
-        else => @as(u16, 0),
-    });
-}

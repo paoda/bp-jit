@@ -1,61 +1,30 @@
 const std = @import("std");
-const sysaudio = @import("sysaudio");
+const c = @import("lib.zig").c;
 
 const Allocator = std.mem.Allocator;
-const Context = sysaudio.Context;
-const Player = sysaudio.Player;
 
 const AudioQueue = @import("util.zig").AudioQueue;
 const Audio = @This();
 const log = std.log.scoped(.audio);
 
-var player: Player = undefined; // yuck
+const errify = @import("lib.zig").errify;
 
-ctx: Context,
+stream: *c.SDL_AudioStream,
 
-pub fn init(allocator: Allocator, audio_queue: *AudioQueue) !Audio {
-    var ctx = try Context.init(null, allocator, .{});
-    try ctx.refresh();
+pub fn init() !Audio {
+    // 256 samples a frame @ 60Hz, Mono Audio
+    const desired: c.SDL_AudioSpec = .{ .freq = 15360, .format = c.SDL_AUDIO_S8, .channels = 1 };
 
-    const default_device = ctx.defaultDevice(.playback) orelse return error.no_device;
-    log.info("default device: {s}", .{default_device.name});
+    const stream = try errify(c.SDL_OpenAudioDeviceStream(c.SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &desired, null, null));
+    errdefer c.SDL_DestroyAudioStream(stream);
 
-    player = try ctx.createPlayer(default_device, writeFn, .{ .user_data = audio_queue });
-
-    log.info("Player Format: {s}", .{@tagName(player.format())});
-    log.info("Player Sample Rate: {}Hz", .{player.sampleRate()});
-    log.info("# of Channels: {}", .{player.channels().len});
-
-    return .{ .ctx = ctx };
+    return .{ .stream = stream };
 }
 
-pub fn start(_: Audio) !void {
-    try player.start();
+pub fn push(self: Audio, buf: *const [256]u8) !void {
+    try errify(c.SDL_PutAudioStreamData(self.stream, buf, buf.len));
 }
 
 pub fn deinit(self: Audio, _: Allocator) void {
-    player.deinit();
-    self.ctx.deinit();
-}
-
-fn writeFn(queue_ptr: ?*anyopaque, output: []u8) void {
-    const queue: *AudioQueue = @ptrCast(@alignCast(queue_ptr));
-    const frame_size = player.format().frameSize(@intCast(player.channels().len));
-
-    log.debug("{} frames in queue", .{queue.len()});
-    log.debug("seeking {} frames\n", .{output.len / frame_size});
-
-    {
-        queue.mutex.lock();
-        defer queue.mutex.unlock();
-
-        var i: u24 = 0;
-        var sample: u8 = 0;
-
-        while (i < output.len) : (i += frame_size) {
-            sample = queue.inner.pop() orelse sample;
-
-            sysaudio.convertTo(u8, &.{ sample, sample }, player.format(), output[i..][0..frame_size]);
-        }
-    }
+    c.SDL_DestroyAudioStream(self.stream);
 }
