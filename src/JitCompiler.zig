@@ -4,11 +4,11 @@ const BytePusher = @import("BytePusher.zig");
 
 const Allocator = std.mem.Allocator;
 const HashMap = std.HashMap(u24, Block, Context, 80);
-const ArrayList = std.ArrayList;
-const log = std.log.scoped(.Jit);
+const ArrayList = std.array_list.Managed;
+const log = std.log.scoped(.jit);
 
 const JitCompiler = @This();
-const JitFnPtr = *const fn (*[BytePusher.mem_size]u8, u32) callconv(.SysV) u32;
+const JitFnPtr = *const fn (*[BytePusher.mem_size]u8, u32) callconv(.{ .x86_64_sysv = .{} }) u32;
 
 code: ArrayList(u8),
 map: HashMap,
@@ -26,8 +26,8 @@ pub fn init(allocator: Allocator) !JitCompiler {
     };
 }
 
-pub fn deinit(self: *JitCompiler, allocator: Allocator) void {
-    self.code.deinit(allocator);
+pub fn deinit(self: *JitCompiler, _: Allocator) void {
+    self.code.deinit();
 
     var it = self.map.iterator();
     while (it.next()) |entry| {
@@ -123,11 +123,12 @@ fn compile(self: *JitCompiler, bp: *const BytePusher) !Block {
     log.info("compiled a block of {} instructions", .{instr_count});
 
     const mem = if (builtin.os.tag != .windows) blk: {
-        const PROT = std.os.PROT;
-        const MAP = std.os.MAP;
+        const PROT = std.posix.PROT;
 
-        break :blk try std.os.mmap(null, self.code.items.len, PROT.WRITE | PROT.EXEC, MAP.ANONYMOUS | MAP.PRIVATE, -1, 0);
+        break :blk try std.posix.mmap(null, self.code.items.len, PROT.WRITE | PROT.EXEC, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0);
     } else blk: {
+        // TODO(kajo): deal with windows impl bitrot
+
         const MEM_COMMIT = std.os.windows.MEM_COMMIT;
         const PAGE_EXECUTE_READWRITE = std.os.windows.PAGE_EXECUTE_READWRITE;
         const alignment = std.mem.page_size;
