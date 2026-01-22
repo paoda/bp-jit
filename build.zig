@@ -42,7 +42,7 @@ pub fn build(b: *std.Build) void {
     });
 
     const zgui = b.dependency("zgui", .{ .shared = false, .backend = .sdl3_opengl3 });
-    const sdl = b.dependency("sdl", .{ .target = target, .optimize = optimize });
+    const sdl = b.dependency("sdl", .{ .target = target, .optimize = .ReleaseSafe });
     const gl = @import("zigglgen").generateBindingsModule(b, .{ .api = .gl, .version = .@"3.3", .profile = .core });
 
     const zgui_lib = zgui.artifact("imgui");
