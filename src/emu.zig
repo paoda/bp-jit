@@ -13,7 +13,6 @@ pub fn run(bp: *BytePusher, fb: *FrameBuffer, audio: *Audio, quit: *std.atomic.V
     var frame_limiter = std.time.Timer.start() catch unreachable;
 
     while (!quit.load(.monotonic)) {
-
         // jit.runFrame(bp); // 2x faster on my laptop
         interp.runFrame(bp);
 
